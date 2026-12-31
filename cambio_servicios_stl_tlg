@@ -1,0 +1,158 @@
+#!/bin/bash
+
+TOKEN="******"
+CHAT_ID="*******"
+EQUIPO=$(hostname)
+
+
+# Fichero de exclusiones de servicios
+EXCLUDE_FILE="/etc/monitor_servicios.exclude"
+
+# Directorio seguro
+STATE_DIR="/var/lib/monitor"
+
+
+if [ ! -d "$STATE_DIR" ]; then
+    mkdir -p "$STATE_DIR"
+    chmod 700 "$STATE_DIR"
+fi
+
+# Guardar passwd y shadow de referencia
+PASSWD_OLD="$STATE_DIR/passwd.old"
+SHADOW_OLD="$STATE_DIR/shadow.old"
+
+# Guardamos puertos abiertos para la comprobación de conexiones
+PUERTOS="22"
+
+# Así filtramos puertos abiertos, no lo voy a poner por la gran cantidad de ruido
+# $(netstat -tln | awk 'NR>2 {print $4}' | awk -F: '{print $NF}' | sort -u | tr '\n' '|' | sed 's/|$//')
+
+# --- Añadir servicio a exclusión ---
+if [ "$1" == "--exclude" ] && [ -n "$2" ]; then
+    grep -qxF "$2" "$EXCLUDE_FILE" || echo "$2" >> "$EXCLUDE_FILE"
+    echo "Servicio $2 añadido a exclusión"
+    exit 0
+fi
+
+# Crear archivo si no existe
+touch "$EXCLUDE_FILE"
+
+while true;
+do
+    # Guardar listado de servicios de referencia
+    systemctl list-units --type=service --all --no-pager --no-legend \
+    | awk '{print $1, $3, $4}' \
+    | grep -v -F -f "$EXCLUDE_FILE" \
+    | sort > $STATE_DIR/cambio_servicios_ant
+
+    # Guardamos listado de conexiones entrantes
+    netstat -tn | grep ESTABLECIDO \
+    | awk '{print $4, $5}' \
+    | grep -E ":($PUERTOS)" \
+    | sort > $STATE_DIR/netstat.old
+#     | grep -v '127.0.0.1' \
+
+    sleep 5
+
+    # Comprobar cambio de servicios
+    systemctl list-units --type=service --all --no-pager --no-legend \
+    | awk '{print $1, $3, $4}' \
+    | grep -v -F -f "$EXCLUDE_FILE" \
+    | sort > $STATE_DIR/cambio_servicios_desp
+
+    # Comprobamos conexiones nuevas entrantes
+    netstat -tn | grep ESTABLECIDO \
+    | awk '{print $4, $5}' \
+    | grep -E ":($PUERTOS)" \
+    | sort > $STATE_DIR/netstat.new
+#     | grep -v '127.0.0.1' \
+
+    # Si hay cambios de servicios, lo mandamos al bot
+    if ! diff $STATE_DIR/cambio_servicios_ant $STATE_DIR/cambio_servicios_desp > /dev/null; then
+        
+        CAMBIOS=$(diff $STATE_DIR/cambio_servicios_ant $STATE_DIR/cambio_servicios_desp)
+
+        echo "$(date) Hay cambios: $CAMBIOS" >> ./log_cambios
+
+        MENSAJE="Hay cambios en los servicios de $EQUIPO:
+$CAMBIOS"
+
+        curl -s -X POST "https://api.telegram.org/bot$TOKEN/sendMessage" \
+            -d chat_id="$CHAT_ID" \
+            --data-urlencode text="$MENSAJE" > /dev/null
+    fi
+
+    # Si hay combios en las conexiones, lo mandamos al bot
+    if ! diff $STATE_DIR/netstat.old $STATE_DIR/netstat.new > /dev/null; then
+        
+        CAMBIOS_NETSTAT=$(diff "$STATE_DIR/netstat.old" "$STATE_DIR/netstat.new" \
+        | grep '^>' \
+        | sed 's/^> //' \
+        | awk '{print $2}' \
+        | sort | uniq)
+
+        MENSAJE_NETSTAT=$(printf "Nueva conexión entrante en $EQUIPO:\n%s\n" "$CAMBIOS_NETSTAT")
+
+        curl -s -X POST "https://api.telegram.org/bot$TOKEN/sendMessage" \
+            -d chat_id="$CHAT_ID" \
+            --data-urlencode text="$MENSAJE_NETSTAT" > /dev/null
+    fi
+
+
+    #Comprobamos si hay cambios en passwd o shadow
+    if [ -f "$PASSWD_OLD" ]; then
+        CAMBIOS_PASSWD=$(diff -u "$PASSWD_OLD" /etc/passwd \
+        | grep '^[+-]' \
+        | grep -v '^---' \
+        | grep -v '^+++' \
+        | head -n 20)
+    fi
+
+    if [ -f "$SHADOW_OLD" ]; then
+        CAMBIOS_SHADOW=$(diff -u "$SHADOW_OLD" /etc/shadow \
+        | grep '^[+-]' \
+        | grep -v '^---' \
+        | grep -v '^+++' \
+        | cut -d: -f1 \
+        | sed 's/^-/Eliminado: /; s/^+/Modificado: /' \
+        | sort -u)
+    fi
+
+    # Si hay cambios los enviamos al bot
+    
+    if [ -n "$CAMBIOS_PASSWD" ] || [ -n "$CAMBIOS_SHADOW" ]; then
+
+        MENSAJE=$(printf "Cambios en credenciales de $EQUIPO:\n")
+
+
+        if [ -n "$CAMBIOS_PASSWD" ]; then
+           MENSAJE+=$(printf "\n passwd:\n%s\n" "$CAMBIOS_PASSWD")
+        fi
+
+        if [ -n "$CAMBIOS_SHADOW" ]; then
+            MENSAJE+=$(printf "\n shadow (usuarios afectados):\n%s\n" "$CAMBIOS_SHADOW")
+        fi
+
+        curl -s -X POST "https://api.telegram.org/bot$TOKEN/sendMessage" \
+            -d chat_id="$CHAT_ID" \
+            --data-urlencode text="$MENSAJE" > /dev/null
+    fi
+
+    # Al final del bucle actualizamos las copias
+    cp /etc/passwd "$PASSWD_OLD"
+    cp /etc/shadow "$SHADOW_OLD"
+    chmod 600 "$PASSWD_OLD" "$SHADOW_OLD" #Así solo tiene permiso para ejecutarla root
+
+done
+
+
+# Para añadir exclusión usar:
+##  sudo bash /usr/local/bin/monitor_servicios.sh --exclude [nombre_servicio]
+
+## Notación: añadir detección de cambios en iptables y ebtables
+## También podia añadir conexiones entrantes, se prodría hacer con netstat
+## 16 de abr 2026, acabo de implementar monitoreo de netstat, no lo he probado, no tengo otro ordenador a mano con el que hacer la conexión
+
+## Siguiente adición, monitorización de cambios sustanciales de los logs de ssh.
+
+## Servicio creado como "monitor-servicios" y copia real almacenada en /usr/local/bin/
