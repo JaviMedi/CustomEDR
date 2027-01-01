@@ -12,7 +12,7 @@ EXCLUDE_FILE="/etc/monitor_servicios.exclude"
 STATE_DIR="/var/lib/monitor"
 
 # Fichero de logs
-LOGS="./log_cambios"
+LOGS="/etc/log_cambios"
 
 
 if [ ! -d "$STATE_DIR" ]; then
@@ -37,13 +37,38 @@ if [ "$1" == "--exclude" ] && [ -n "$2" ]; then
     exit 0
 fi
 
-# Crear archivo si no existe
+# Crear archivos si no existen
 touch "$EXCLUDE_FILE"
+touch "$LOGS"
 
+# Función para enviar notificaciones a Telegram
+enviar_telegram() {
+    local MENSAJE="$1"
+
+    if [ -z "$MENSAJE" ]; then
+        echo "Error: mensaje vacío" >> $LOGS
+        return 1
+    fi
+
+    curl -fsS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+        -d "chat_id=${CHAT_ID}" \
+        --data-urlencode "text=${MENSAJE}" \
+        > /dev/null
+
+    if [ $? -ne 0 ]; then
+        echo "$(date) ERROR: No se pudo enviar el mensaje a Telegram" >> $LOGS
+        return 1
+    fi
+}
+
+
+
+
+## Main
 while true;
 do
     # Guardar listado de servicios de referencia
-    systemctl list-units --type=service --all --no-pager --no-legend \
+    systemctl list-units --type=service --all --no-pager --no-legend --plain \
     | awk '{print $1, $3, $4}' \
     | grep -v -F -f "$EXCLUDE_FILE" \
     | sort > $STATE_DIR/cambio_servicios_ant
@@ -58,7 +83,7 @@ do
     sleep 5
 
     # Comprobar cambio de servicios
-    systemctl list-units --type=service --all --no-pager --no-legend \
+    systemctl list-units --type=service --all --no-pager --no-legend --plain \
     | awk '{print $1, $3, $4}' \
     | grep -v -F -f "$EXCLUDE_FILE" \
     | sort > $STATE_DIR/cambio_servicios_desp
@@ -73,16 +98,16 @@ do
     # Si hay cambios de servicios, lo mandamos al bot
     if ! diff $STATE_DIR/cambio_servicios_ant $STATE_DIR/cambio_servicios_desp > /dev/null; then
         
-        CAMBIOS=$(diff $STATE_DIR/cambio_servicios_ant $STATE_DIR/cambio_servicios_desp)
+        CAMBIOS=$(diff -u $STATE_DIR/cambio_servicios_ant $STATE_DIR/cambio_servicios_desp \
+            | grep -E '^[+-]' \
+            | grep -vE '^(\+\+\+|---)')
 
         echo "$(date) Hay cambios en los servicios de $EQUIPO: $CAMBIOS" >> $LOGS
 
         MENSAJE="Hay cambios en los servicios de $EQUIPO:
 $CAMBIOS"
 
-        curl -s -X POST "https://api.telegram.org/bot$TOKEN/sendMessage" \
-            -d chat_id="$CHAT_ID" \
-            --data-urlencode text="$MENSAJE" > /dev/null
+        enviar_telegram "$MENSAJE"
     fi
 
     # Si hay combios en las conexiones, lo mandamos al bot
@@ -97,10 +122,9 @@ $CAMBIOS"
         MENSAJE_NETSTAT=$(printf "Nueva conexión entrante en $EQUIPO:\n%s\n" "$CAMBIOS_NETSTAT")
 
         echo "$(date) Nueva conexión entrante en $EQUIPO: $CAMBIOS_NETSTAT" >> $LOGS
+        
+        enviar_telegram "$MENSAJE_NETSTAT"
 
-        curl -s -X POST "https://api.telegram.org/bot$TOKEN/sendMessage" \
-            -d chat_id="$CHAT_ID" \
-            --data-urlencode text="$MENSAJE_NETSTAT" > /dev/null
     fi
 
 
@@ -140,9 +164,7 @@ $CAMBIOS"
             echo "$(date) Hay cambios en el fichero shadow de $EQUIPO: $MENSAJE" >> $LOGS
         fi
 
-        curl -s -X POST "https://api.telegram.org/bot$TOKEN/sendMessage" \
-            -d chat_id="$CHAT_ID" \
-            --data-urlencode text="$MENSAJE" > /dev/null
+        enviar_telegram "$MENSAJE"
     fi
 
     # Al final del bucle actualizamos las copias
