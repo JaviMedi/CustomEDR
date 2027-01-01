@@ -2,8 +2,15 @@
 
 TOKEN="******"
 CHAT_ID="*******"
+ADMIN_ID="*******"
 EQUIPO=$(hostname)
 
+
+# Configuración de Telegram
+TELEGRAM_OFFSET_FILE="/var/lib/monitor/telegram.offset"
+
+# Configuración del firewall
+EDR_CHAIN="CUSTOMEDR_BLOCK"
 
 # Fichero de exclusiones de servicios
 EXCLUDE_FILE="/etc/monitor_servicios.exclude"
@@ -13,6 +20,9 @@ STATE_DIR="/var/lib/monitor"
 
 # Fichero de logs
 LOGS="/etc/log_cambios"
+
+# Listado de IPs bloqueadas
+IP_BLOCK_FILE="/var/lib/monitor/ips_bloqueadas.txt"
 
 
 if [ ! -d "$STATE_DIR" ]; then
@@ -40,31 +50,254 @@ fi
 # Crear archivos si no existen
 touch "$EXCLUDE_FILE"
 touch "$LOGS"
+touch "$TELEGRAM_OFFSET_FILE"
+chmod 600 "$TELEGRAM_OFFSET_FILE"
+touch "$IP_BLOCK_FILE"
+chmod 600 "$IP_BLOCK_FILE"
+
 
 # Función para enviar notificaciones a Telegram
 enviar_telegram() {
     local MENSAJE="$1"
 
-    if [ -z "$MENSAJE" ]; then
-        echo "Error: mensaje vacío" >> $LOGS
-        return 1
-    fi
-
     curl -fsS -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
         -d "chat_id=${CHAT_ID}" \
         --data-urlencode "text=${MENSAJE}" \
         > /dev/null
+}
 
-    if [ $? -ne 0 ]; then
-        echo "$(date) ERROR: No se pudo enviar el mensaje a Telegram" >> $LOGS
+# Iniciar Firewall
+inicializar_firewall() {
+
+    iptables -w -N "$EDR_CHAIN" 2>/dev/null || true
+
+    if ! iptables -w -C INPUT -j "$EDR_CHAIN" 2>/dev/null; then
+        iptables -w -I INPUT 1 -j "$EDR_CHAIN"
+    fi
+}
+
+# Comprobar que la IP sea válida
+validar_ip() {
+
+    local IP="$1"
+    local OCTETO
+
+    [[ "$IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+
+    IFS='.' read -r -a OCTETOS <<< "$IP"
+
+    for OCTETO in "${OCTETOS[@]}"; do
+        (( OCTETO >= 0 && OCTETO <= 255 )) || return 1
+    done
+
+    return 0
+}
+
+# Esta funcion recorre la lista de bloqueos cada vez que inicias el firewall y mantiene los bloqueos de sesiones anteriores
+# Puto Iptables que no es persistente, la de trabajo que me das...
+restaurar_bloqueos() {
+    local IP
+
+    inicializar_firewall
+
+    while IFS= read -r IP; do
+
+        # Saltar líneas vacías
+        [ -z "$IP" ] && continue
+
+        # Validar dirección IP
+        if ! validar_ip "$IP"; then
+            echo "$(date) ERROR: IP no válida: $IP" >&2
+            continue
+        fi
+
+        # Comprobar si ya existe la regla
+        if iptables -w -C "$EDR_CHAIN" -s "$IP" -j DROP 2>/dev/null; then
+            echo "$(date) INFO: $IP ya estaba bloqueada"
+            continue
+        fi
+
+        # Añadir únicamente si no existe
+        if iptables -w -A "$EDR_CHAIN" -s "$IP" -j DROP; then
+            echo "$(date) INFO: Bloqueo restaurado para $IP"
+        else
+            echo "$(date) ERROR: No se pudo restaurar el bloqueo de $IP" >&2
+        fi
+
+    done < "$IP_BLOCK_FILE"
+}
+
+# Bloquear IP
+bloquear_ip() {
+    local IP="$1"
+
+    if ! validar_ip "$IP"; then
+        enviar_telegram "Dirección IPv4 no válida: $IP"
+        return 1
+    fi
+
+    if grep -Fxq "$IP" "$IP_BLOCK_FILE"; then
+        enviar_telegram "La IP $IP ya estaba bloqueada en $EQUIPO"
+        return 0
+    fi
+
+    if iptables -w -A "$EDR_CHAIN" -s "$IP" -j DROP; then
+        echo "$IP" >> "$IP_BLOCK_FILE"
+
+        enviar_telegram "IP BLOQUEADA
+Equipo: $EQUIPO
+Dirección: $IP
+Acción: DROP"
+    else
+        enviar_telegram "Error bloqueando $IP"
         return 1
     fi
 }
 
+# Desbloquear IPs
+desbloquear_ip() {
+    local IP="$1"
+    local TEMP_FILE
 
+    if ! validar_ip "$IP"; then
+        enviar_telegram "Dirección IPv4 no válida: $IP"
+        return 1
+    fi
+
+    if ! grep -Fxq "$IP" "$IP_BLOCK_FILE"; then
+        enviar_telegram "La IP $IP no está bloqueada por CustomEDR"
+        return 0
+    fi
+
+    if ! iptables -w -D "$EDR_CHAIN" -s "$IP" -j DROP; then
+        enviar_telegram "Error eliminando la regla de firewall para $IP"
+        return 1
+    fi
+
+    TEMP_FILE=$(mktemp)
+
+    grep -Fxv "$IP" "$IP_BLOCK_FILE" > "$TEMP_FILE"
+    cat "$TEMP_FILE" > "$IP_BLOCK_FILE"
+
+    rm -f "$TEMP_FILE"
+
+    enviar_telegram "IP DESBLOQUEADA
+Equipo: $EQUIPO
+Dirección: $IP"
+}
+
+# Listar IPs bloqueadas
+listar_bloqueadas() {
+    local IPS
+
+    IPS=$(cat "$IP_BLOCK_FILE")
+
+    if [ -z "$IPS" ]; then
+        enviar_telegram "No hay IP bloqueadas en $EQUIPO"
+    else
+        enviar_telegram "IP BLOQUEADAS EN $EQUIPO:
+
+$IPS"
+    fi
+}
+
+
+# --- Procesar comandos recibidos de Telegram ---
+procesar_comandos() {
+
+    local OFFSET
+    local RESPUESTA
+    local UPDATE
+    local USER_ID
+    local CHAT
+    local TEXTO
+    local COMANDO
+    local IP
+    local EXTRA
+
+    OFFSET=$(cat "$TELEGRAM_OFFSET_FILE" 2>/dev/null || echo 0)
+
+    RESPUESTA=$(curl -fsS --max-time 4 -G \
+        "https://api.telegram.org/bot${TOKEN}/getUpdates" \
+        --data-urlencode "offset=$OFFSET" \
+        --data-urlencode "timeout=1" \
+        --data-urlencode 'allowed_updates=["message"]') || return 1
+
+    if ! jq -e '.ok == true' >/dev/null 2>&1 <<< "$RESPUESTA"; then
+        return 1
+    fi
+
+    while IFS= read -r UPDATE; do
+
+        local UPDATE_ID
+        UPDATE_ID=$(jq -r '.update_id' <<< "$UPDATE")
+
+        # Actualizar offset para no procesar mensajes repetidos
+        OFFSET=$((UPDATE_ID + 1))
+        echo "$OFFSET" > "$TELEGRAM_OFFSET_FILE"
+
+        USER_ID=$(jq -r '.message.from.id // empty' <<< "$UPDATE")
+        CHAT=$(jq -r '.message.chat.id // empty' <<< "$UPDATE")
+        TEXTO=$(jq -r '.message.text // empty' <<< "$UPDATE")
+
+        # Ignorar mensajes de otros chats o usuarios
+        if [[ "$CHAT" != "$CHAT_ID" ]] || [[ "$USER_ID" != "$ADMIN_ID" ]]; then
+            continue
+        fi
+
+        # Ignorar mensajes vacíos
+        [ -z "$TEXTO" ] && continue
+
+        read -r COMANDO IP EXTRA <<< "$TEXTO"
+
+        # Eliminar posible mención al bot: /bloquear@MiBot
+        COMANDO="${COMANDO%%@*}"
+
+        case "$COMANDO" in
+
+            /bloquear)
+                if [ -n "$IP" ] && [ -z "$EXTRA" ]; then
+                    bloquear_ip "$IP"
+                else
+                    enviar_telegram "Uso correcto: /bloquear IP"
+                fi
+                ;;
+
+            /desbloquear)
+                if [ -n "$IP" ] && [ -z "$EXTRA" ]; then
+                    desbloquear_ip "$IP"
+                else
+                    enviar_telegram "Uso correcto: /desbloquear IP"
+                fi
+                ;;
+
+            /bloqueadas)
+                listar_bloqueadas
+                ;;
+
+            /estado)
+                enviar_telegram "CustomEDR activo
+Equipo: $EQUIPO
+Estado: Funcionando"
+                ;;
+
+            /uso)
+                enviar_telegram "Listado de comandos en $EQUIPO:
+#/estado
+#/bloquear
+#/desbloquear
+#/bloqueadas"
+                ;;
+
+        esac
+
+    done < <(jq -c '.result[]?' <<< "$RESPUESTA")
+}
 
 
 ## Main
+inicializar_firewall
+restaurar_bloqueos
 while true;
 do
     # Guardar listado de servicios de referencia
@@ -171,6 +404,8 @@ $CAMBIOS"
     cp /etc/passwd "$PASSWD_OLD"
     cp /etc/shadow "$SHADOW_OLD"
     chmod 600 "$PASSWD_OLD" "$SHADOW_OLD" #Así solo tiene permiso para ejecutarla root
+    # Tambien comprobamos que si hay comandos pendientes en Telegram
+    procesar_comandos
 
 done
 
@@ -185,3 +420,5 @@ done
 ## Siguiente adición, monitorización de cambios sustanciales de los logs de ssh.
 
 ## Servicio creado como "monitor-servicios" y copia real almacenada en /usr/local/bin/
+
+## Creo que los comandos del firewal funcionan, ha sido sorprendentemente sencillo, los comandos son autodescriptivos: /estado, /bloquear /desbloquear /bloqueadas
